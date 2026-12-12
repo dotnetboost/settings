@@ -431,11 +431,8 @@ public sealed partial class SettingManager : ISettingManager
     }
 
     /// <summary>
-    /// Turns the rows about to be written, and the state they replaced, into the per-property
-    /// diff an observer is handed. <paramref name="rows"/> already holds only what changed.
-    /// </summary>
-    /// <summary>
     /// The diff for an update: one entry per row written whose value a reader will see change.
+    /// <paramref name="rows"/> already holds only the rows whose stored value changes.
     /// <para>
     /// A property with no stored row was being read as its default, so that default is its old
     /// value — not <c>null</c>, which would report a value that was already 30 as changing from

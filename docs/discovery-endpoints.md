@@ -32,8 +32,9 @@ app.MapSettingsEndpoints(requireIfMatch: false, includeDiscovery: false);
 `name` is the persistence key — the `Name` on `[SettingGroup]`, or the class name — which is not
 necessarily the route. `requiresAuthorization` says whether any of the
 [three layers](rest-api.md#three-layers-all-of-which-must-pass) protects the group: `[Authorize]`
-on the class, a declared `Policy` or `WritePolicy`, or a policy on the route group
-`MapSettingsEndpoints(o => …)` returned.
+on the class, a declared `Policy` or `WritePolicy`, or a policy on the endpoints' route group —
+the one `MapSettingsEndpoints(o => …)` returns, or any group the endpoints are mapped inside. So
+endpoints mapped inside a group that requires sign-in report `true` for every group.
 
 This endpoint is anonymous unless the route group carries a policy, which covers it too. What it reveals is the inventory of route segments and persistence
 keys, which the per-group endpoints — anonymous by default, and named after your classes —

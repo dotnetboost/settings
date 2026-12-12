@@ -240,7 +240,8 @@ Both policies are optional. Most applications need neither: a policy on the rout
 every group.
 
 The group list reports `requiresAuthorization: true` for a group that any of the three layers
-protects.
+protects — including a policy on any route group the endpoints are mapped inside, not only the
+one `MapSettingsEndpoints` returns.
 
 > The [`samples/SampleApp`](../samples/SampleApp) settings classes carry no `[Authorize]` on
 > purpose — the sample is a showcase of the library's features and runs without an identity

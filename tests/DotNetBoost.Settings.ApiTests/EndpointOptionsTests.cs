@@ -213,6 +213,24 @@ public class EndpointOptionsTests
             Assert.True(await RequiresAuthorization(root.As("user", "admin"), "second"));
     }
 
+    /// <summary>
+    /// The flag reads the list endpoint's own metadata, which includes every group it is mapped
+    /// inside — so an existing caller of the unchanged overload, mapping inside a group that
+    /// requires sign-in, sees <c>true</c> for every group, attribute or not. The changelog says so.
+    /// </summary>
+    [Fact]
+    public async Task GroupList_InsideAnAuthorizedGroup_ReportsEveryGroupAsRequiringAuthorization()
+    {
+        await using var host = await Host.StartAsync(mainInsideSignedInGroup: true);
+        var signedIn = host.As("user");
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await host.Client.GetAsync("/api/settings")).StatusCode);
+
+        var groups = (await signedIn.GetFromJsonAsync<List<JsonElement>>("/api/settings"))!;
+        Assert.NotEmpty(groups);
+        Assert.All(groups, g => Assert.True(g.GetProperty("requiresAuthorization").GetBoolean(), g.GetProperty("route").GetString()));
+    }
+
     private static async Task<bool> RequiresAuthorization(HttpClient client, string route)
     {
         var list = await client.GetFromJsonAsync<List<JsonElement>>($"/{AdminPrefix}");
@@ -260,7 +278,8 @@ public class EndpointOptionsTests
         public static async Task<Host> StartAsync(
             Action<DotNetBoost.Settings.Core.SettingGroupOptions>? groupOptions = null,
             Action<DotNetBoost.Settings.Core.SettingBuilder>? declare = null,
-            Action<RouteGroupBuilder>? onRoot = null)
+            Action<RouteGroupBuilder>? onRoot = null,
+            bool mainInsideSignedInGroup = false)
         {
             var second = new ServiceCollection();
             second.AddLogging();
@@ -290,7 +309,12 @@ public class EndpointOptionsTests
             app.UseAuthentication();
             app.UseAuthorization();
 
-            app.MapSettingsEndpoints();
+            // The application's own copy through the unchanged overload — inside a group that
+            // requires sign-in when asked, as an application with a signed-in area maps it.
+            if (mainInsideSignedInGroup)
+                app.MapGroup("").RequireAuthorization().MapSettingsEndpoints();
+            else
+                app.MapSettingsEndpoints();
 
             var root = app.MapSettingsEndpoints(o =>
             {
