@@ -381,6 +381,41 @@ public class EfCoreWriteParticipantRegistrationTests
             .Build();
     }
 
+    /// <summary>
+    /// Build() checks the groups declared with AddGroup. Here rather than in UnitTests, whose
+    /// assembly holds duplicate [SettingGroup] classes on purpose and so never passes Build().
+    /// </summary>
+    [Fact]
+    public void Build_RefusesADeclaredGroupWithNoRoute()
+    {
+        var services = new ServiceCollection();
+        services.AddDbContext<ParticipantDbContext>(o => o.UseSqlite("DataSource=:memory:"));
+
+        var builder = services.AddSettings()
+            .UseEntityFrameworkCore<ParticipantDbContext>()
+            .AddGroup<RoutelessSettings>();
+
+        var ex = Assert.Throws<InvalidOperationException>(() => builder.Build());
+        Assert.Contains("no route", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Build_AcceptsDeclaredGroups()
+    {
+        var services = new ServiceCollection();
+        services.AddDbContext<ParticipantDbContext>(o => o.UseSqlite("DataSource=:memory:"));
+
+        services.AddSettings()
+            .UseEntityFrameworkCore<ParticipantDbContext>()
+            .AddGroup<RoutelessSettings>("routeless")
+            .Build();
+    }
+
+    public class RoutelessSettings
+    {
+        public string? Value { get; set; }
+    }
+
     [Fact]
     public void UseDapper_RefusesAParticipant_InBuild()
     {

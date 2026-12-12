@@ -261,7 +261,7 @@ public sealed partial class SettingManager : ISettingManager
         // One notification for the whole write, not one per row: the N properties of a single
         // save are one edit, and the shared correlation id is what says so.
         var listeners = ResolveListeners();
-        var write     = listeners.Any ? NewWrite(map, SettingWriteKind.Updated, BuildChanges(map, rows, prevMap)) : null;
+        var write     = listeners.Any ? NewUpdate(map, BuildChanges(map, rows, prevMap, model!)) : null;
 
         await RunParticipantsAsync(listeners, write, ct).ConfigureAwait(false);
         await CommitAsync(() => _store.UpsertManyAsync(rows, ct)).ConfigureAwait(false);
@@ -335,7 +335,7 @@ public sealed partial class SettingManager : ISettingManager
         }
 
         var listeners = ResolveListeners();
-        var write     = listeners.Any ? NewWrite(map, SettingWriteKind.Updated, BuildChanges(map, [row], prevMap)) : null;
+        var write     = listeners.Any ? NewUpdate(map, BuildChanges(map, [row], prevMap, candidate!)) : null;
 
         await RunParticipantsAsync(listeners, write, ct).ConfigureAwait(false);
         await CommitAsync(() => _store.UpsertManyAsync([row], ct)).ConfigureAwait(false);
@@ -434,32 +434,72 @@ public sealed partial class SettingManager : ISettingManager
     /// Turns the rows about to be written, and the state they replaced, into the per-property
     /// diff an observer is handed. <paramref name="rows"/> already holds only what changed.
     /// </summary>
+    /// <summary>
+    /// The diff for an update: one entry per row written whose value a reader will see change.
+    /// <para>
+    /// A property with no stored row was being read as its default, so that default is its old
+    /// value — not <c>null</c>, which would report a value that was already 30 as changing from
+    /// nothing. A row written for such a property with a value <em>equal</em> to the default is
+    /// still stored, but it is not a change anyone can see, so it is left out of the diff.
+    /// </para>
+    /// </summary>
+    /// <param name="map">The group's type map.</param>
+    /// <param name="rows">The rows about to be written.</param>
+    /// <param name="prevMap">The stored rows they replace, by key.</param>
+    /// <param name="model">
+    /// The instance the rows were built from, for the plaintext of a <c>[Sensitive]</c> row:
+    /// its stored value may already be ciphertext, and comparing that with a default would
+    /// report every first save of a secret as a change.
+    /// </param>
     private static List<SettingChange> BuildChanges(
-        TypeMap map, List<Setting> rows, Dictionary<string, Setting> prevMap)
+        TypeMap map, List<Setting> rows, Dictionary<string, Setting> prevMap, object model)
     {
-        var sensitive = map.Properties
-            .Where(p => p.IsSensitive)
-            .Select(p => p.Name)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
         var changes = new List<SettingChange>(rows.Count);
 
         foreach (var row in rows)
         {
+            var prop = map.Properties.FirstOrDefault(
+                p => string.Equals(p.Name, row.Key, StringComparison.OrdinalIgnoreCase));
+
+            prevMap.TryGetValue(row.Key, out var prev);
+
+            string? oldValue;
+            if (prev is not null)
+            {
+                oldValue = prev.Value;
+            }
+            else
+            {
+                oldValue = prop is null ? null : map.DefaultForms.GetValueOrDefault(prop.Name);
+
+                if (prop is not null && oldValue is not null && prop.Getter(model) is { } raw &&
+                    string.Equals(Extensions.ConvertFrom(prop.PropertyType, raw), oldValue, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+            }
+
             // Redaction is decided here rather than by the observer, so a [Sensitive] value
             // cannot escape through a recording or forwarding observer by omission.
-            if (sensitive.Contains(row.Key))
+            if (prop?.IsSensitive == true)
             {
                 changes.Add(new SettingChange(row.Key, null, null, IsRedacted: true));
                 continue;
             }
 
-            prevMap.TryGetValue(row.Key, out var prev);
-            changes.Add(new SettingChange(row.Key, prev?.Value, row.Value, IsRedacted: false));
+            changes.Add(new SettingChange(row.Key, oldValue, row.Value, IsRedacted: false));
         }
 
         return changes;
     }
+
+    /// <summary>
+    /// The notification for an update, or <c>null</c> when nothing in it is visible to a reader
+    /// — a first save that stored only defaults. Its rows are written all the same; it simply
+    /// has nothing to tell a participant or an observer, as a save that changes nothing has not.
+    /// </summary>
+    private SettingWrite? NewUpdate(TypeMap map, List<SettingChange> changes)
+        => changes.Count == 0 ? null : NewWrite(map, SettingWriteKind.Updated, changes);
 
     /// <summary>
     /// The diff for a clear: one entry per row about to be deleted, with the stored value as
@@ -727,8 +767,36 @@ public sealed partial class SettingManager : ISettingManager
             var route = t.GetCustomAttribute<SettingGroupAttribute>()?.Route;
             var name  = SettingGroupAttribute.ResolveName(t);
 
-            return new TypeMap(t, name, string.IsNullOrWhiteSpace(route) ? name : route, props);
+            return new TypeMap(t, name, string.IsNullOrWhiteSpace(route) ? name : route, props, DefaultForms(t, props));
         });
+
+    /// <summary>
+    /// What each property reads as when the store holds no row for it, in the form a row would
+    /// store it: the class's initial value with any <c>[SettingDefault]</c> applied, exactly as
+    /// <see cref="MapToModel{T}"/> builds it. <c>null</c> for a property whose default is null.
+    /// </summary>
+    private static Dictionary<string, string?> DefaultForms(Type type, List<PropertyMap> props)
+    {
+        var forms = new Dictionary<string, string?>(props.Count, StringComparer.OrdinalIgnoreCase);
+
+        object? blank;
+        try   { blank = Activator.CreateInstance(type); }
+        catch (MissingMethodException) { return forms; }
+        if (blank is null) return forms;
+
+        foreach (var prop in props)
+        {
+            if (prop.DefaultValue is not null &&
+                Extensions.TryConvertTo(prop.PropertyType, prop.DefaultValue.ToString()!, out var def))
+            {
+                prop.Setter(blank, def);
+            }
+
+            forms[prop.Name] = prop.Getter(blank) is { } raw ? Extensions.ConvertFrom(prop.PropertyType, raw) : null;
+        }
+
+        return forms;
+    }
 
     private static PropertyMap BuildPropertyMap(PropertyInfo p)
     {
@@ -844,7 +912,12 @@ public sealed partial class SettingManager : ISettingManager
     /// <summary>What this instance's cached copy of a group was loaded under, and when it was last re-checked.</summary>
     private sealed record CacheProbe(string? Version, DateTimeOffset CheckedAt);
 
-    private sealed record TypeMap(Type Type, string GroupName, string Route, IReadOnlyList<PropertyMap> Properties);
+    private sealed record TypeMap(
+        Type Type,
+        string GroupName,
+        string Route,
+        IReadOnlyList<PropertyMap> Properties,
+        IReadOnlyDictionary<string, string?> DefaultForms);
 
     private sealed record PropertyMap(
         string Name,

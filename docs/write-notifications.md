@@ -147,8 +147,15 @@ Identify a group by `GroupName`, not by `GroupType`'s name. Moving the class to 
 namespace changes its full name but not the rows it reads, so anything keyed on the type name
 would split one group's history in two.
 
-Each `SettingChange` is `(PropertyName, OldValue, NewValue, IsRedacted)`. `OldValue` is `null`
-when the property had never been stored.
+Each `SettingChange` is `(PropertyName, OldValue, NewValue, IsRedacted)`.
+
+**A property that had never been stored changes from its default.** Until it is first written,
+every reader sees the class's default — its initialiser, or `[SettingDefault]` — so that default
+is its `OldValue`, in the form a row would store it. `OldValue` is `null` only when the default
+itself is `null`. A first save that stores a property's default writes the row, as always, but
+does not report it, because nothing a reader sees has changed; a first save that stores nothing
+but defaults raises no notification at all. To tell a group's first save from a later one, check
+whether it has rows (`ExistsAsync`) before writing, not whether `OldValue` is `null`.
 
 A clear lists what it deleted: one entry per stored row, with the value it held as `OldValue` and
 `NewValue` `null`. It reads the group first to do that, but only when a participant or observer

@@ -104,6 +104,66 @@ public class FluentSettingValidatorTests
         Assert.Throws<ArgumentNullException>(() => new ServiceCollection().AddFluentValidationSettings(null!));
     }
 
+    /// <summary>
+    /// An assembly often holds validators for more than settings — commands, requests — that
+    /// may need services a second container does not have. The filter keeps those out, and
+    /// their bridges with them, so the container does not fail <c>ValidateOnBuild</c>.
+    /// </summary>
+    [Fact]
+    public void AddFluentValidationSettings_WithAFilter_RegistersOnlyTheValidatorsItAccepts()
+    {
+        var services = new ServiceCollection();
+        var asked    = new List<Type>();
+
+        services.AddFluentValidationSettings(typeof(BridgeSettingsValidator).Assembly, t =>
+        {
+            asked.Add(t);
+            return t == typeof(BridgeSettings);
+        });
+
+        Assert.Contains(typeof(BridgeSettings), asked);
+        Assert.Contains(typeof(NotASettingsCommand), asked);
+
+        Assert.Contains(services, d => d.ServiceType == typeof(IValidator<BridgeSettings>));
+        Assert.DoesNotContain(services, d => d.ServiceType == typeof(IValidator<NotASettingsCommand>));
+
+        var provider = services.BuildServiceProvider();
+        var bridge   = Assert.Single(provider.GetServices<ISettingValidator>());
+        Assert.True(bridge.CanValidate(typeof(BridgeSettings)));
+    }
+
+    [Fact]
+    public void UseFluentValidation_WithAFilter_RegistersOnlyTheValidatorsItAccepts()
+    {
+        var services = new ServiceCollection();
+
+        services.AddSettings().UseFluentValidation(
+            typeof(BridgeSettingsValidator).Assembly, validates: t => t == typeof(BridgeSettings));
+
+        Assert.Single(services, d => d.ServiceType == typeof(ISettingValidator));
+        Assert.DoesNotContain(services, d => d.ServiceType == typeof(IValidator<NotASettingsCommand>));
+    }
+
+    [Fact]
+    public void UseFluentValidation_WithoutAFilter_StillRegistersEveryValidator()
+    {
+        var services = new ServiceCollection();
+
+        services.AddSettings().UseFluentValidation(typeof(BridgeSettingsValidator).Assembly);
+
+        Assert.Contains(services, d => d.ServiceType == typeof(IValidator<BridgeSettings>));
+        Assert.Contains(services, d => d.ServiceType == typeof(IValidator<NotASettingsCommand>));
+    }
+
+    [Fact]
+    public void FilterOverloads_RejectANullFilter()
+    {
+        var assembly = typeof(BridgeSettingsValidator).Assembly;
+
+        Assert.Throws<ArgumentNullException>(() => new ServiceCollection().AddFluentValidationSettings(assembly, null!));
+        Assert.Throws<ArgumentNullException>(() => new ServiceCollection().AddSettings().UseFluentValidation(assembly, null!));
+    }
+
     private static FluentSettingValidator<BridgeSettings> Bridge() => new(new BridgeSettingsValidator());
 
     public class BridgeSettings
@@ -121,5 +181,16 @@ public class FluentSettingValidatorTests
             RuleFor(x => x.Host).NotEmpty().MinimumLength(3);
             RuleFor(x => x.Port).InclusiveBetween(1, 65_535);
         }
+    }
+
+    /// <summary>Not a settings class: what a filter is there to leave out.</summary>
+    public class NotASettingsCommand
+    {
+        public string Name { get; set; } = string.Empty;
+    }
+
+    public class NotASettingsCommandValidator : AbstractValidator<NotASettingsCommand>
+    {
+        public NotASettingsCommandValidator() => RuleFor(x => x.Name).NotEmpty();
     }
 }

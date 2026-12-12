@@ -45,6 +45,19 @@ builder.Services.AddSettings()
     .Build();
 ```
 
+If the assembly also holds validators that are not for settings — commands, requests, things
+that need services this container does not have — pass a filter. It is asked with each validated
+type, the `T` of `IValidator<T>`, and a validator it refuses is not registered at all:
+
+```csharp
+.UseFluentValidation(typeof(Program).Assembly,
+    validates: t => t.Namespace == "MyApp.Settings")
+```
+
+Without it, a second container built with `ValidateOnBuild` fails on the first validator whose
+dependencies it cannot resolve. `AddFluentValidationSettings(assembly, validates)` takes the same
+filter.
+
 When a value is invalid:
 
 - `SetAsync()` throws `SettingValidationException`. Its `Errors` dictionary maps each property name to its messages. Nothing is written.

@@ -1,5 +1,6 @@
 using DotNetBoost.Settings.Core.Attributes;
 using DotNetBoost.Settings.Core.Interfaces;
+using DotNetBoost.Settings.Core.Models;
 using DotNetBoost.Settings.Core.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -41,6 +42,49 @@ public sealed class SettingBuilder
     }
 
     /// <summary>
+    /// Declares <typeparamref name="T"/> as a group this copy of the library serves, under
+    /// <paramref name="route"/>.
+    /// <para>
+    /// Once a container declares any group, <c>MapSettingsEndpoints</c> maps exactly the
+    /// declared ones and no longer scans the loaded assemblies for <c>[SettingGroup]</c>
+    /// classes, so a declared class needs no attribute. A container that declares none maps
+    /// every attributed class, as before.
+    /// </para>
+    /// </summary>
+    /// <typeparam name="T">The settings class.</typeparam>
+    /// <param name="route">
+    /// The route segment. <c>null</c>: the class's <c>[SettingGroup]</c> route; a class with
+    /// neither is refused by <see cref="Build"/>.
+    /// </param>
+    /// <param name="configure">Optional per-group authorization; see <see cref="SettingGroupOptions"/>.</param>
+    public SettingBuilder AddGroup<T>(string? route = null, Action<SettingGroupOptions>? configure = null)
+        where T : class, new()
+        => AddGroup(typeof(T), route, configure);
+
+    /// <summary>
+    /// Declares <paramref name="type"/> as a group this copy of the library serves. See
+    /// <see cref="AddGroup{T}"/>. <see cref="Build"/> refuses a class without a public
+    /// parameterless constructor.
+    /// </summary>
+    public SettingBuilder AddGroup(Type type, string? route = null, Action<SettingGroupOptions>? configure = null)
+    {
+        ArgumentNullException.ThrowIfNull(type);
+
+        var options = new SettingGroupOptions();
+        configure?.Invoke(options);
+
+        // Registered now and checked by Build(), with every other registration it reads, so a
+        // mistake is reported with all the others rather than one at a time.
+        var resolved = route ?? type.GetCustomAttribute<SettingGroupAttribute>()?.Route ?? string.Empty;
+        Services.AddSingleton(new SettingGroupRegistration(
+            type, resolved.Trim('/'), Blank(options.Policy), Blank(options.WritePolicy)));
+
+        return this;
+
+        static string? Blank(string? policy) => string.IsNullOrWhiteSpace(policy) ? null : policy;
+    }
+
+    /// <summary>
     /// Validates the builder configuration and returns the service collection.
     /// Call once at the end of the configuration chain.
     /// </summary>
@@ -54,8 +98,9 @@ public sealed class SettingBuilder
     /// </remarks>
     /// <exception cref="InvalidOperationException">
     /// No provider is configured, a <c>[SettingGroup]</c> class breaks a naming rule, a
-    /// settings group has two different projectors registered, or a write participant is
-    /// registered for a provider that cannot commit what it enlists.
+    /// declared group has no route, shares a route, name or type with another or has no public
+    /// parameterless constructor, a settings group has two different projectors registered, or
+    /// a write participant is registered for a provider that cannot commit what it enlists.
     /// </exception>
     public IServiceCollection Build()
     {
@@ -67,6 +112,7 @@ public sealed class SettingBuilder
         }
 
         SettingBuilderValidator.Validate(AppDomain.CurrentDomain.GetAssemblies());
+        SettingBuilderValidator.ValidateGroups(Services);
         SettingBuilderValidator.ValidateProjectors(Services);
         SettingBuilderValidator.ValidateWriteParticipants(Services, ProviderName, SupportsWriteParticipants);
         return Services;
@@ -141,6 +187,68 @@ public static class SettingBuilderValidator
             .Select(t => (Type: t, Attr: t.GetCustomAttribute<SettingGroupAttribute>()))
             .Where(x => x.Attr is not null).ToList();
         Run(tagged!);
+    }
+
+    /// <summary>
+    /// Checks the groups declared with <see cref="SettingBuilder.AddGroup{T}"/>: each has a
+    /// route and a public parameterless constructor, and no two share a type, a route or a
+    /// resolved name. Two declarations of one type would serve one group twice; two on one route
+    /// would make the second unreachable; two with one name would read and write each other's
+    /// rows.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">A rule was violated; the message lists every offender.</exception>
+    public static void ValidateGroups(IServiceCollection services)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+
+        var groups = services
+            .Where(d => d.ServiceType == typeof(SettingGroupRegistration))
+            .Select(d => d.ImplementationInstance)
+            .OfType<SettingGroupRegistration>()
+            .ToList();
+
+        if (groups.Count == 0) return;
+
+        var problems = new List<string>();
+
+        foreach (var g in groups.Where(g => string.IsNullOrWhiteSpace(g.Route)))
+        {
+            problems.Add($"  {g.Type.FullName}: no route. Pass one to AddGroup, or put [SettingGroup(\"route\")] on the class.");
+        }
+
+        foreach (var g in groups.Where(g => g.Type.IsAbstract || g.Type.GetConstructor(Type.EmptyTypes) is null))
+        {
+            problems.Add($"  {g.Type.FullName}: needs to be a concrete class with a public parameterless constructor.");
+        }
+
+        foreach (var dup in groups.GroupBy(g => g.Type).Where(x => x.Count() > 1))
+        {
+            problems.Add($"  {dup.Key.FullName}: declared {dup.Count()} times.");
+        }
+
+        foreach (var dup in groups
+                     .Where(g => !string.IsNullOrWhiteSpace(g.Route))
+                     .DistinctBy(g => g.Type)
+                     .GroupBy(g => g.Route, StringComparer.OrdinalIgnoreCase)
+                     .Where(x => x.Count() > 1))
+        {
+            problems.Add($"  Route '{dup.Key}': {string.Join(", ", dup.Select(g => g.Type.FullName))}.");
+        }
+
+        foreach (var dup in groups
+                     .DistinctBy(g => g.Type)
+                     .GroupBy(g => SettingGroupAttribute.ResolveName(g.Type), StringComparer.OrdinalIgnoreCase)
+                     .Where(x => x.Count() > 1))
+        {
+            problems.Add($"  Name '{dup.Key}': {string.Join(", ", dup.Select(g => g.Type.FullName))}. " +
+                         "Set a distinct [SettingGroup] Name to separate them.");
+        }
+
+        if (problems.Count == 0) return;
+
+        var sb = new StringBuilder("Invalid settings group declarations (AddGroup):");
+        foreach (var problem in problems) sb.AppendLine().Append(problem);
+        throw new InvalidOperationException(sb.ToString());
     }
 
     /// <summary>

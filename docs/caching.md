@@ -60,6 +60,38 @@ it did before and needs no configuration.
 Register your own transport — a bus, a database table, a pub/sub topic — with
 `UseChangeSignal<T>()` over `ISettingChangeSignal`.
 
+`SynchronizeThroughDistributedCache` takes two parameters, both optional:
+
+| Parameter | Default | |
+|---|---|---|
+| `keyPrefix` | `DotNetBoost.Settings:version:` | Prefixes the cache entry holding each group's token, followed by the group's name. |
+| `checkInterval` | 5 seconds | How often, at most, a cache hit re-checks its group's token. Sets `ChangeCheckInterval`. |
+
+Give `keyPrefix` a value of its own whenever something else that could use the same group
+names shares the cache: another application, or another copy of the library in this one.
+
+### Two copies of the library sharing one cache
+
+An application running two copies of the library — its own, and another registered in a second
+container for a second database — may point both at one `IDistributedCache`. Give each its own
+prefix:
+
+```csharp
+builder.Services.AddSettings()
+    .UseEntityFrameworkCore<AppDbContext>()
+    .SynchronizeThroughDistributedCache()                                     // the default prefix
+    .Build();
+
+second.AddSettings()
+    .UseEntityFrameworkCore<ReportingDbContext>()
+    .SynchronizeThroughDistributedCache(keyPrefix: "Reporting.Settings:version:")
+    .Build();
+```
+
+With the same prefix nothing goes wrong with the values — each copy reads its own store — but a
+save of a group in one copy publishes a token the other copy's group of the same name also reads,
+and that group reloads for nothing.
+
 > **This is about cache coherence, and nothing else.** `ISettingChangedHandler<T>` and
 > `ISettingWriteObserver` stay in-process by design: the signal makes other instances notice a
 > new *value*, it does not run their handlers. If you need every node to react, publish from an

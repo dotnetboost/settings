@@ -43,3 +43,8 @@ never skips the ones after it. Each failure is also counted on the `DotNetBoost.
 see [Write notifications](write-notifications.md#failure-policy).
 
 Registering both is normal — they are not alternatives.
+
+Other instances learn of a write through the change signal, which refreshes their cached values
+but runs none of their handlers; see
+[Running on more than one instance](caching.md#running-on-more-than-one-instance), including
+what two copies of the library sharing one cache need.

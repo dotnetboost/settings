@@ -11,7 +11,10 @@ generated from the class rather than from guesswork about the shape of a JSON re
 **Neither returns a stored value.** That is what `GET /api/settings/{route}` is for, and keeping
 these two free of values is what makes them safe to expose more widely than values are.
 
-Both are registered by `MapSettingsEndpoints()` by default. Turn them off with:
+Both are registered by `MapSettingsEndpoints()` by default, under its prefix (`api/settings`
+unless [`Prefix`](rest-api.md#options) says otherwise), and list exactly the groups it maps — the
+[declared](defining-settings.md#declaring-the-groups-a-container-serves) ones when the container
+declares any. Turn them off with:
 
 ```csharp
 app.MapSettingsEndpoints(requireIfMatch: false, includeDiscovery: false);
@@ -27,9 +30,12 @@ app.MapSettingsEndpoints(requireIfMatch: false, includeDiscovery: false);
 ```
 
 `name` is the persistence key — the `Name` on `[SettingGroup]`, or the class name — which is not
-necessarily the route. `requiresAuthorization` says whether the class carries `[Authorize]`.
+necessarily the route. `requiresAuthorization` says whether any of the
+[three layers](rest-api.md#three-layers-all-of-which-must-pass) protects the group: `[Authorize]`
+on the class, a declared `Policy` or `WritePolicy`, or a policy on the route group
+`MapSettingsEndpoints(o => …)` returned.
 
-This endpoint is anonymous. What it reveals is the inventory of route segments and persistence
+This endpoint is anonymous unless the route group carries a policy, which covers it too. What it reveals is the inventory of route segments and persistence
 keys, which the per-group endpoints — anonymous by default, and named after your classes —
 already make guessable. If you would rather not publish the list anyway, turn discovery off.
 

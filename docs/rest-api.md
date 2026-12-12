@@ -8,7 +8,9 @@ dotnet add package DotNetBoost.Settings.API --prerelease
 app.MapSettingsEndpoints();
 ```
 
-Registers, per `[SettingGroup]` class:
+Registers, per `[SettingGroup]` class — or per group declared with
+[`AddGroup`](defining-settings.md#declaring-the-groups-a-container-serves), when the container
+declares any:
 
 | Method | Route | Description |
 |---|---|---|
@@ -22,6 +24,83 @@ without being wrapped in a `MapGroup("")` purely to hang a tag on.
 
 The last two are the discovery pair, and neither returns a stored value. They are on by default;
 `MapSettingsEndpoints(requireIfMatch: false, includeDiscovery: false)` leaves them out.
+
+## Options
+
+The overload that takes options returns the route group every endpoint is mapped in:
+
+```csharp
+app.MapSettingsEndpoints(o =>
+{
+    o.Prefix           = "api/settings";   // the default
+    o.RequireIfMatch   = true;             // a POST without If-Match gets 428
+    o.IncludeDiscovery = true;             // the default
+})
+.RequireAuthorization("SettingsAdmin");    // every group, and the list
+```
+
+| Option | Default | |
+|---|---|---|
+| `Prefix` | `api/settings` | The base path. |
+| `RequireIfMatch` | `false` | As the `requireIfMatch` parameter. |
+| `IncludeDiscovery` | `true` | As the `includeDiscovery` parameter. |
+| `Container` | the application's | The container a copy of the library is registered in, read at map time for its declared groups and projection types. Needs `RequestServices`. |
+| `RequestServices` | `HttpContext.RequestServices` | Where a request's `ISettingManager`, validators, schema contributors and projectors come from. |
+
+`MapSettingsEndpoints()` and `MapSettingsEndpoints(requireIfMatch, includeDiscovery)` still map
+exactly what they did.
+
+**Endpoint names.** Under the default prefix the names are `ListSettingGroups`,
+`Get{Class}`, `Update{Class}` and `Schema{Class}`, as before. Under any other prefix they are
+scoped by it — `api/admin/settings` gives `ApiAdminSettingsGet{Class}` — so two mappings in one
+application cannot collide.
+
+### A second copy of the library, over HTTP
+
+An application can run two copies of the library: its own, in the application's container, and
+another bound to a second database, in a second `IServiceCollection` it builds itself. Declare the
+second copy's groups beside its store, and map it with `Container` and `RequestServices`:
+
+```csharp
+var second = new ServiceCollection();
+second.AddDbContext<ReportingDbContext>(/* … */);
+second.AddSettings()
+    .UseEntityFrameworkCore<ReportingDbContext>()
+    .AddGroup<RetentionSettings>("retention")
+    .AddGroup<ExportSettings>("exports", g => g.WritePolicy = "exports.manage")
+    .UseFluentValidation(typeof(RetentionSettings).Assembly,
+        validates: t => t == typeof(RetentionSettings) || t == typeof(ExportSettings))
+    .Build();
+var secondRoot = second.BuildServiceProvider();
+
+// One scope of the second container per request, disposed with the request's own scope.
+builder.Services.AddScoped(_ => new ReportingScope(secondRoot.CreateScope()));
+
+app.MapSettingsEndpoints();                                   // the application's own copy
+
+app.MapSettingsEndpoints(o =>
+    {
+        o.Prefix          = "api/reporting/settings";
+        o.Container       = secondRoot;
+        o.RequestServices = http => http.RequestServices.GetRequiredService<ReportingScope>().Services;
+    })
+    .RequireAuthorization("admin");
+```
+
+```csharp
+public sealed class ReportingScope(IServiceScope scope) : IDisposable
+{
+    public IServiceProvider Services => scope.ServiceProvider;
+    public void Dispose() => scope.Dispose();
+}
+```
+
+Each mapping serves its own container's groups from its own store. `Container` without
+`RequestServices` throws at map time: that container's groups served through the application's
+`ISettingManager` would read the wrong store.
+
+If both copies synchronise through one `IDistributedCache`, give them
+[different key prefixes](caching.md#two-copies-of-the-library-sharing-one-cache).
 
 > There is no `/audit` endpoint. Auditing is not built in — see
 > [Write notifications](write-notifications.md) for the hook that replaced it.
@@ -108,7 +187,7 @@ would promise a write the API refuses.
 authorization policy — who may read and write your settings is your application's decision, not
 this package's. It gives you the mechanism; you choose the policy.
 
-Apply `[Authorize]` to the settings class and it covers all three endpoints for that group:
+Apply `[Authorize]` to the settings class and it covers every endpoint for that group:
 
 ```csharp
 [SettingGroup("payment", Name = "PaymentSettings")]
@@ -136,6 +215,32 @@ roles, policies, schemes:
 
 Remember that authorization is per class. Adding a new `[SettingGroup]` starts it anonymous, so
 the attribute is worth adding at the same time as the class rather than afterwards.
+
+### Three layers, all of which must pass
+
+1. **The returned route group.** `MapSettingsEndpoints(o => …).RequireAuthorization("admin")`
+   covers every group and the group list. The simplest way to secure everything at once.
+2. **`[Authorize]` on the class**, as above.
+3. **A declared group's policies**, for a group declared with `AddGroup`:
+
+   ```csharp
+   .AddGroup<PaymentSettings>("payment", g =>
+   {
+       g.Policy      = "payments.read";     // every route of the group
+       g.WritePolicy = "payments.manage";   // the POST alone, on top of Policy
+   })
+   ```
+
+   `Policy` is what `[Authorize(Policy = …)]` says, for a class you would rather not decorate.
+   Alongside the attribute it adds to it: ASP.NET Core requires every policy an endpoint carries,
+   so a declaration can tighten the attribute, never loosen it. `WritePolicy` is what the
+   attribute cannot say — a different rule for writing than for reading.
+
+Both policies are optional. Most applications need neither: a policy on the route group covers
+every group.
+
+The group list reports `requiresAuthorization: true` for a group that any of the three layers
+protects.
 
 > The [`samples/SampleApp`](../samples/SampleApp) settings classes carry no `[Authorize]` on
 > purpose — the sample is a showcase of the library's features and runs without an identity
