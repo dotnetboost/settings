@@ -23,7 +23,29 @@ namespace Microsoft.Extensions.DependencyInjection
         {
             ArgumentNullException.ThrowIfNull(builder);
             ArgumentNullException.ThrowIfNull(assembly);
-            RegisterValidators(builder.Services, assembly);
+            RegisterValidators(builder.Services, assembly, validates: null);
+            return builder;
+        }
+
+        /// <summary>
+        /// As <see cref="UseFluentValidation(SettingBuilder, Assembly)"/>, registering only the
+        /// validators whose validated type <paramref name="validates"/> accepts.
+        /// </summary>
+        /// <param name="builder">The settings builder.</param>
+        /// <param name="assembly">The assembly to scan.</param>
+        /// <param name="validates">
+        /// Asked with each validated type — the <c>T</c> of <c>IValidator&lt;T&gt;</c>. A validator
+        /// whose type it refuses is not registered, and neither is its bridge to
+        /// <see cref="ISettingValidator"/>. Use it when the assembly also holds validators that are
+        /// not for settings, or that need services this container does not have.
+        /// </param>
+        public static SettingBuilder UseFluentValidation(
+            this SettingBuilder builder, Assembly assembly, Func<Type, bool> validates)
+        {
+            ArgumentNullException.ThrowIfNull(builder);
+            ArgumentNullException.ThrowIfNull(assembly);
+            ArgumentNullException.ThrowIfNull(validates);
+            RegisterValidators(builder.Services, assembly, validates);
             return builder;
         }
 
@@ -32,11 +54,26 @@ namespace Microsoft.Extensions.DependencyInjection
         {
             ArgumentNullException.ThrowIfNull(services);
             ArgumentNullException.ThrowIfNull(assembly);
-            RegisterValidators(services, assembly);
+            RegisterValidators(services, assembly, validates: null);
             return services;
         }
 
-        private static void RegisterValidators(IServiceCollection services, Assembly assembly)
+        /// <summary>
+        /// Standalone registration helper, registering only the validators whose validated type
+        /// <paramref name="validates"/> accepts. See
+        /// <see cref="UseFluentValidation(SettingBuilder, Assembly, Func{Type, bool})"/>.
+        /// </summary>
+        public static IServiceCollection AddFluentValidationSettings(
+            this IServiceCollection services, Assembly assembly, Func<Type, bool> validates)
+        {
+            ArgumentNullException.ThrowIfNull(services);
+            ArgumentNullException.ThrowIfNull(assembly);
+            ArgumentNullException.ThrowIfNull(validates);
+            RegisterValidators(services, assembly, validates);
+            return services;
+        }
+
+        private static void RegisterValidators(IServiceCollection services, Assembly assembly, Func<Type, bool>? validates)
         {
             var pairs = assembly.GetTypes()
                 .Where(t => !t.IsAbstract && !t.IsInterface)
@@ -48,6 +85,7 @@ namespace Microsoft.Extensions.DependencyInjection
                                              i.GetGenericTypeDefinition() == typeof(IValidator<>))
                 })
                 .Where(x => x.ServiceType is not null)
+                .Where(x => validates is null || validates(x.ServiceType!.GetGenericArguments()[0]))
                 .ToList();
 
             // One contributor covers every settings type: it resolves the validator per type

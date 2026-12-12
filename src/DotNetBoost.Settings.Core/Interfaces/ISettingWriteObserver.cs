@@ -18,8 +18,10 @@ public enum SettingWriteKind
 /// <summary>One property's change within a write.</summary>
 /// <param name="PropertyName">The property that changed, as named on the settings class.</param>
 /// <param name="OldValue">
-/// The value before the write, or <c>null</c> when the property had never been stored.
-/// Always <c>null</c> when <paramref name="IsRedacted"/> is set.
+/// The value before the write. For a property that had never been stored, the default every
+/// reader saw until now — its initialiser, or <c>[SettingDefault]</c> — in stored form, and
+/// <c>null</c> only when that default is <c>null</c>. Always <c>null</c> when
+/// <paramref name="IsRedacted"/> is set.
 /// </param>
 /// <param name="NewValue">
 /// The value as written. Always <c>null</c> when <paramref name="IsRedacted"/> is set, and for

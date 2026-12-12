@@ -21,6 +21,38 @@ public class PaymentSettings
 - `[SettingGroup]` route value must be unique and non-empty.
 - Violations throw `InvalidOperationException` at `Build()` time — fail fast at startup, not at 2am in production.
 
+## Declaring the groups a container serves
+
+`MapSettingsEndpoints()` maps every `[SettingGroup]` class in the loaded assemblies. That is right
+for an application with one copy of the library. An application with two — its own, and a second
+one in a container it builds for another database — needs to say which groups belong to which,
+and it says so where the copy is configured:
+
+```csharp
+second.AddSettings()
+    .UseEntityFrameworkCore<ReportingDbContext>()
+    .AddGroup<RetentionSettings>("retention")
+    .AddGroup<ExportSettings>()               // the route from its [SettingGroup]
+    .Build();
+```
+
+- **Once a container declares any group, its endpoints map exactly the declared ones**, and the
+  assemblies are not scanned. A declared class needs no `[SettingGroup]`, so it cannot leak into
+  the main container's scan either. A container that declares none maps every attributed class,
+  as before.
+- **The route** defaults to the class's `[SettingGroup]` route. The **name** — the persistence
+  key — is resolved as always: the attribute's `Name`, else the class name.
+- **`Build()` checks the declarations**: a group with no route, two groups on one route or with
+  one name, a type declared twice, or a class without a public parameterless constructor fail
+  there.
+- **Declaring is about serving, not storing.** `ISettingManager.For<T>()` reads and writes any
+  class, declared or not.
+- Optional per-group authorization policies: see
+  [Securing the endpoints](rest-api.md#three-layers-all-of-which-must-pass).
+
+Serving the second container over HTTP is in
+[REST API endpoints](rest-api.md#a-second-copy-of-the-library-over-http).
+
 ## Group names
 
 `[SettingGroup]` carries two independent identifiers, and it is worth knowing which is which:

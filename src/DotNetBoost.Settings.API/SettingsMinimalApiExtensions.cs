@@ -19,7 +19,8 @@ using System.Text.Json;
 namespace Microsoft.Extensions.DependencyInjection;
 
 /// <summary>
-/// Generates REST endpoints for every <c>[SettingGroup]</c> class in the loaded assemblies.
+/// Generates REST endpoints for the settings groups: those declared with <c>AddGroup</c>, or
+/// every <c>[SettingGroup]</c> class in the loaded assemblies when none is declared.
 /// </summary>
 public static class SettingsMinimalApiExtensions
 {
@@ -51,13 +52,15 @@ public static class SettingsMinimalApiExtensions
         new() { PropertyNameCaseInsensitive = true };
 
     /// <summary>
-    /// Registers GET and POST endpoints for every <c>[SettingGroup]</c>-decorated class.
+    /// Registers GET and POST endpoints for every <c>[SettingGroup]</c>-decorated class, or for
+    /// the groups declared with <c>AddGroup</c> when the container has any.
     /// </summary>
     public static void MapSettingsEndpoints(this IEndpointRouteBuilder endpoints)
         => endpoints.MapSettingsEndpoints(requireIfMatch: false);
 
     /// <summary>
-    /// Registers GET and POST endpoints for every <c>[SettingGroup]</c>-decorated class.
+    /// Registers GET and POST endpoints for every <c>[SettingGroup]</c>-decorated class, or for
+    /// the groups declared with <c>AddGroup</c> when the container has any.
     /// </summary>
     /// <param name="endpoints">The route builder.</param>
     /// <param name="requireIfMatch">
@@ -78,78 +81,208 @@ public static class SettingsMinimalApiExtensions
     /// </param>
     public static void MapSettingsEndpoints(
         this IEndpointRouteBuilder endpoints, bool requireIfMatch, bool includeDiscovery = true)
-    {
-        var settingTypes = AppDomain.CurrentDomain
-            .GetAssemblies()
-            .SelectMany(SafeTypes)
-            .Where(t => t.GetCustomAttribute<SettingGroupAttribute>() is not null)
-            .ToList();
-
-        foreach (var type in settingTypes)
+        => endpoints.MapSettingsEndpoints(o =>
         {
-            var attr  = type.GetCustomAttribute<SettingGroupAttribute>()!;
-            var auth  = type.GetCustomAttribute<AuthorizeAttribute>();
-            var group = endpoints.MapGroup($"api/settings/{attr.Route}").WithTags(EndpointTag);
+            o.RequireIfMatch   = requireIfMatch;
+            o.IncludeDiscovery = includeDiscovery;
+        });
 
-            if (auth is not null)
-                group.RequireAuthorization(auth);
+    /// <summary>
+    /// Registers the settings endpoints as <paramref name="configure"/> describes: under which
+    /// prefix, over which container, with which request rules.
+    /// <para>
+    /// <b>Which groups.</b> If the container has any group declared with <c>AddGroup</c>,
+    /// exactly those are mapped, at <c>{prefix}/{route}</c>, and the loaded assemblies are not
+    /// scanned. If it has none, every <c>[SettingGroup]</c> class is mapped.
+    /// </para>
+    /// <para>
+    /// <b>Authorization</b> comes in three layers, all of which must pass: whatever the caller
+    /// puts on the returned route group, which covers every endpoint including the list; a
+    /// group's <c>[Authorize]</c>; and a declared group's <c>Policy</c>, plus its
+    /// <c>WritePolicy</c> on the <c>POST</c>.
+    /// </para>
+    /// </summary>
+    /// <returns>The route group every endpoint is mapped in, for conventions that apply to all of them.</returns>
+    /// <exception cref="InvalidOperationException">
+    /// <see cref="SettingEndpointOptions.Container"/> is set without
+    /// <see cref="SettingEndpointOptions.RequestServices"/>: one container's groups served from
+    /// another's manager would read the wrong store.
+    /// </exception>
+    public static RouteGroupBuilder MapSettingsEndpoints(
+        this IEndpointRouteBuilder endpoints, Action<SettingEndpointOptions> configure)
+    {
+        ArgumentNullException.ThrowIfNull(endpoints);
+        ArgumentNullException.ThrowIfNull(configure);
+
+        var options = new SettingEndpointOptions();
+        configure(options);
+
+        if (options.Container is not null && options.RequestServices is null)
+        {
+            throw new InvalidOperationException(
+                "SettingEndpointOptions.Container is set but RequestServices is not. The endpoints would " +
+                "map that container's groups and then serve them from the application's own ISettingManager, " +
+                "which reads a different store. Set RequestServices to resolve from a scope of the container.");
+        }
+
+        var prefix = (options.Prefix ?? string.Empty).Trim('/');
+        if (prefix.Length == 0)
+            throw new InvalidOperationException("SettingEndpointOptions.Prefix must not be empty.");
+
+        var container = options.Container ?? endpoints.ServiceProvider;
+        Func<HttpContext, IServiceProvider> services = options.RequestServices ?? (ctx => ctx.RequestServices);
+
+        // Names must be unique across the application, so a second mapping under another prefix
+        // scopes its own; the default prefix keeps the names earlier releases published.
+        var names = string.Equals(prefix, SettingEndpointOptions.DefaultPrefix, StringComparison.OrdinalIgnoreCase)
+            ? string.Empty
+            : NameScope(prefix);
+
+        var groups = ResolveGroups(container);
+        var root   = endpoints.MapGroup(prefix).WithTags(EndpointTag);
+
+        foreach (var g in groups)
+        {
+            var group = root.MapGroup(g.Route);
+
+            if (g.Authorize is not null)
+                group.RequireAuthorization(g.Authorize);
+
+            // Added beside the attribute, never instead of it: an endpoint requires every
+            // policy it carries, so a declaration can only tighten what the class says.
+            if (g.Policy is not null)
+                group.RequireAuthorization(g.Policy);
 
             // One resolve per group at map time. A projector itself is scoped and cannot be
             // resolved here, which is exactly why the response type has to be declared
             // separately rather than discovered from the projector.
-            var declared = endpoints.ServiceProvider
-                .GetKeyedService<SettingProjectionDescriptor>(type)?.Projection;
+            var declared = container.GetKeyedService<SettingProjectionDescriptor>(g.Type)?.Projection;
 
-            RegisterGet(group, type, declared);
-            RegisterPost(group, type, requireIfMatch);
+            RegisterGet(group, g.Type, declared, services, names);
+            var post = RegisterPost(group, g.Type, options.RequireIfMatch, services, names);
+
+            if (g.WritePolicy is not null)
+                post.RequireAuthorization(g.WritePolicy);
 
             // Inside the same group, so it inherits the RequireAuthorization above: a group's
             // endpoints should not disagree about who may look at it.
-            if (includeDiscovery) RegisterSchemaGet(group, type);
+            if (options.IncludeDiscovery) RegisterSchemaGet(group, g, services, names);
         }
 
-        if (includeDiscovery) RegisterGroupList(endpoints, settingTypes);
+        if (options.IncludeDiscovery) RegisterGroupList(root, groups, names);
+
+        return root;
+    }
+
+    /// <summary>One group as it is mapped: what it serves and who may reach it.</summary>
+    private sealed record MappedGroup(
+        Type Type, string Route, string Name, AuthorizeAttribute? Authorize, string? Policy, string? WritePolicy)
+    {
+        public bool HasOwnAuthorization => Authorize is not null || Policy is not null || WritePolicy is not null;
     }
 
     /// <summary>
-    /// <c>GET /api/settings</c> — the registered groups. Routes and persistence keys only;
-    /// nothing here reads the store.
+    /// The declared groups when the container has any; otherwise every <c>[SettingGroup]</c>
+    /// class in the loaded assemblies, which is all earlier releases knew how to map.
     /// </summary>
-    private static void RegisterGroupList(IEndpointRouteBuilder endpoints, List<Type> settingTypes)
+    private static List<MappedGroup> ResolveGroups(IServiceProvider container)
     {
-        // Resolved once at startup rather than per request: the set of [SettingGroup] classes
-        // cannot change while the application runs.
-        var groups = settingTypes
-            .Select(t => new SettingGroupDescriptor(
-                Route:                 t.GetCustomAttribute<SettingGroupAttribute>()!.Route,
-                Name:                  SettingGroupAttribute.ResolveName(t),
-                RequiresAuthorization: t.GetCustomAttribute<AuthorizeAttribute>() is not null))
-            .OrderBy(g => g.Route, StringComparer.Ordinal)
-            .ToList();
+        var declared = container.GetServices<SettingGroupRegistration>().ToList();
 
-        endpoints.MapGet("api/settings", () => Results.Ok(groups))
-            .WithTags(EndpointTag)
-            .WithName("ListSettingGroups")
+        if (declared.Count > 0)
+        {
+            return declared
+                .Select(r => new MappedGroup(
+                    r.Type,
+                    r.Route,
+                    SettingGroupAttribute.ResolveName(r.Type),
+                    r.Type.GetCustomAttribute<AuthorizeAttribute>(),
+                    r.Policy,
+                    r.WritePolicy))
+                .ToList();
+        }
+
+        return AppDomain.CurrentDomain
+            .GetAssemblies()
+            .SelectMany(SafeTypes)
+            .Where(t => t.GetCustomAttribute<SettingGroupAttribute>() is not null)
+            .Select(t => new MappedGroup(
+                t,
+                t.GetCustomAttribute<SettingGroupAttribute>()!.Route,
+                SettingGroupAttribute.ResolveName(t),
+                t.GetCustomAttribute<AuthorizeAttribute>(),
+                Policy: null,
+                WritePolicy: null))
+            .ToList();
+    }
+
+    /// <summary><c>api/admin/settings</c> → <c>ApiAdminSettings</c>, the prefix of every endpoint name.</summary>
+    private static string NameScope(string prefix)
+    {
+        var sb = new System.Text.StringBuilder(prefix.Length);
+        var upper = true;
+
+        foreach (var c in prefix)
+        {
+            if (!char.IsLetterOrDigit(c)) { upper = true; continue; }
+            sb.Append(upper ? char.ToUpperInvariant(c) : c);
+            upper = false;
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// <c>GET {prefix}</c> — the mapped groups. Routes and persistence keys only; nothing here
+    /// reads the store.
+    /// </summary>
+    private static void RegisterGroupList(RouteGroupBuilder root, List<MappedGroup> mapped, string names)
+    {
+        // Whether a group requires authorization also depends on what the caller puts on the
+        // returned route group, which happens after this method returns. That is read from the
+        // list endpoint's own metadata — it sits in the same route group — on the first request.
+        IReadOnlyList<SettingGroupDescriptor>? groups = null;
+
+        root.MapGet("/", (HttpContext ctx) =>
+            {
+                groups ??= Describe(mapped, ctx.GetEndpoint()?.Metadata);
+                return Results.Ok(groups);
+            })
+            .WithName($"{names}ListSettingGroups")
             .WithSummary("Lists the registered settings groups. Returns no values.")
             .Produces<IReadOnlyList<SettingGroupDescriptor>>();
+
+        static List<SettingGroupDescriptor> Describe(List<MappedGroup> mapped, EndpointMetadataCollection? metadata)
+        {
+            var anonymous  = metadata?.GetMetadata<IAllowAnonymous>() is not null;
+            var everywhere = !anonymous && metadata?.GetMetadata<IAuthorizeData>() is not null;
+
+            return mapped
+                .Select(g => new SettingGroupDescriptor(
+                    Route:                 g.Route,
+                    Name:                  g.Name,
+                    RequiresAuthorization: !anonymous && (everywhere || g.HasOwnAuthorization)))
+                .OrderBy(g => g.Route, StringComparer.Ordinal)
+                .ToList();
+        }
     }
 
     /// <summary>
-    /// <c>GET /api/settings/{route}/schema</c> — what the group's properties are, so a client
+    /// <c>GET {prefix}/{route}/schema</c> — what the group's properties are, so a client
     /// can generate a form from the class instead of guessing at the shape of a response.
     /// </summary>
-    private static void RegisterSchemaGet(RouteGroupBuilder group, Type type)
+    private static void RegisterSchemaGet(
+        RouteGroupBuilder group, MappedGroup mapped, Func<HttpContext, IServiceProvider> services, string names)
     {
-        var route     = type.GetCustomAttribute<SettingGroupAttribute>()!.Route;
-        var groupName = SettingGroupAttribute.ResolveName(type);
+        var type = mapped.Type;
 
         // The property list is a fact about the class, so it is built once. Constraints are
         // resolved per request, because a contributor is a registered service.
         var properties = SettingSchema.Describe(type);
 
-        group.MapGet("/schema", (IServiceProvider sp) =>
+        group.MapGet("/schema", (HttpContext ctx) =>
         {
-            var constraints = DescribeConstraints(sp, type);
+            var constraints = DescribeConstraints(services(ctx), type);
 
             var described = properties
                 .Select(p => new SettingPropertyDescriptor(
@@ -165,9 +298,9 @@ public static class SettingsMinimalApiExtensions
                     Constraints: constraints.GetValueOrDefault(p.Name)))
                 .ToList();
 
-            return Results.Ok(new SettingGroupSchema(route, groupName, described));
+            return Results.Ok(new SettingGroupSchema(mapped.Route, mapped.Name, described));
         })
-        .WithName($"Schema{type.Name}")
+        .WithName($"{names}Schema{type.Name}")
         .WithSummary($"Describes the {type.Name} properties. Returns no values.")
         .Produces<SettingGroupSchema>();
     }
@@ -310,11 +443,16 @@ public static class SettingsMinimalApiExtensions
             "Schema contributors {Winner} and {Loser} both describe {Group}.{Property}'s " +
             "'{Constraint}' constraint; keeping the first registered.");
 
-    private static void RegisterGet(RouteGroupBuilder group, Type type, Type? declared)
+    private static void RegisterGet(
+        RouteGroupBuilder group, Type type, Type? declared, Func<HttpContext, IServiceProvider> services, string names)
     {
-        group.MapGet("/", async (HttpContext ctx, ISettingManager manager, CancellationToken ct) =>
+        // The handlers take HttpContext and resolve from `services` rather than binding
+        // ISettingManager as a parameter, so a mapping over another container serves that
+        // container's store. OpenAPI output is unchanged: services were never documented.
+        group.MapGet("/", async (HttpContext ctx, CancellationToken ct) =>
         {
-            var accessor = GetAccessor(manager, type);
+            var sp       = services(ctx);
+            var accessor = GetAccessor(sp.GetRequiredService<ISettingManager>(), type);
 
             // Read the revision before the values, so the tag can never describe a state newer
             // than the body it is attached to.
@@ -334,7 +472,7 @@ public static class SettingsMinimalApiExtensions
             // expected to depend on per-request state. Nothing registered means the group is
             // serialised exactly as before.
             var projectorType = ProjectorTypes.GetOrAdd(type, MakeProjectorType);
-            if (ctx.RequestServices.GetService(projectorType) is { } projector && result is not null)
+            if (sp.GetService(projectorType) is { } projector && result is not null)
             {
                 result = await ProjectorDelegates.GetOrAdd(type, CreateProjectorDelegate)(projector, result, ct)
                     .ConfigureAwait(false);
@@ -342,7 +480,7 @@ public static class SettingsMinimalApiExtensions
 
             return Results.Ok(result);
         })
-        .WithName($"Get{type.Name}")
+        .WithName($"{names}Get{type.Name}")
         .WithSummary($"Returns the current {type.Name} settings.")
 
         // The projection when a typed projector declared one, otherwise the stored group.
@@ -351,10 +489,12 @@ public static class SettingsMinimalApiExtensions
         .Produces(200, declared ?? type);
     }
 
-    private static void RegisterPost(RouteGroupBuilder group, Type type, bool requireIfMatch)
+    private static RouteHandlerBuilder RegisterPost(
+        RouteGroupBuilder group, Type type, bool requireIfMatch, Func<HttpContext, IServiceProvider> services, string names)
     {
-        group.MapPost("/", async (HttpContext ctx, ISettingManager manager, IServiceProvider sp) =>
+        return group.MapPost("/", async (HttpContext ctx) =>
         {
+            var sp      = services(ctx);
             var ifMatch = ParseIfMatch(ctx.Request.Headers.IfMatch);
 
             // Presence is what the requirement is about, not whether a concrete tag came back:
@@ -375,7 +515,7 @@ public static class SettingsMinimalApiExtensions
             var validationResult = await ValidateAsync(body, type, sp).ConfigureAwait(false);
             if (validationResult is not null) return validationResult;
 
-            var accessor = GetAccessor(manager, type);
+            var accessor = GetAccessor(sp.GetRequiredService<ISettingManager>(), type);
             var setter   = SetterDelegates.GetOrAdd(type, CreateSetterDelegate);
 
             try
@@ -393,7 +533,7 @@ public static class SettingsMinimalApiExtensions
 
             return Results.NoContent();
         })
-        .WithName($"Update{type.Name}")
+        .WithName($"{names}Update{type.Name}")
         .WithSummary($"Updates the {type.Name} settings.")
         .Accepts(type, "application/json")
         .Produces(204)

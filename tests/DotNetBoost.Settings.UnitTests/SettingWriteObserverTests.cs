@@ -75,7 +75,7 @@ public class SettingWriteObserverTests
     }
 
     [Fact]
-    public async Task Change_FirstWrite_HasNullOldValue()
+    public async Task Change_FirstWrite_OfAPropertyWhoseDefaultIsNull_HasNullOldValue()
     {
         var (mgr, _, observer) = Build();
 
@@ -84,6 +84,146 @@ public class SettingWriteObserverTests
         var change = Single(observer, nameof(ObservedSettings.Host));
         Assert.Null(change.OldValue);
         Assert.Equal("first.example.com", change.NewValue);
+    }
+
+    /// <summary>
+    /// Until a group is first saved, every reader sees its defaults. Its first save therefore
+    /// changes a property <em>from</em> that default, not from nothing — otherwise an audit
+    /// trail shows a value that was already 30 as appearing out of thin air.
+    /// </summary>
+    [Fact]
+    public async Task Change_FirstWrite_ReportsTheDefault_AsTheOldValue()
+    {
+        var (mgr, _, observer) = Build();
+
+        await mgr.For<DefaultedSettings>().SetAsync(new DefaultedSettings { RetentionDays = 45 });
+
+        var change = Single(observer, nameof(DefaultedSettings.RetentionDays));
+        Assert.Equal("30", change.OldValue);
+        Assert.Equal("45", change.NewValue);
+    }
+
+    [Fact]
+    public async Task Change_FirstWrite_UsesSettingDefault_OverTheInitialiser()
+    {
+        var (mgr, _, observer) = Build();
+
+        await mgr.For<DefaultedSettings>().SetAsync(new DefaultedSettings { Retries = 7 });
+
+        Assert.Equal("5", Single(observer, nameof(DefaultedSettings.Retries)).OldValue);
+    }
+
+    /// <summary>
+    /// A first-save property equal to its default is stored, as before, but nothing a reader
+    /// sees changed, so it is not reported.
+    /// </summary>
+    [Fact]
+    public async Task Change_FirstWrite_OfAValueEqualToItsDefault_IsStoredButNotReported()
+    {
+        var (mgr, store, observer) = Build();
+
+        await mgr.For<DefaultedSettings>().SetAsync(new DefaultedSettings { Host = "a", Retries = 5 });
+
+        var change = Assert.Single(Assert.Single(observer.Writes).Changes);
+        Assert.Equal(nameof(DefaultedSettings.Host), change.PropertyName);
+        Assert.Equal("30", (await store.GetAsync(nameof(DefaultedSettings), nameof(DefaultedSettings.RetentionDays)))!.Value);
+    }
+
+    [Fact]
+    public async Task Write_FirstSave_OfNothingButDefaults_IsStored_AndRaisesNoNotification()
+    {
+        var (mgr, store, observer) = Build();
+
+        await mgr.For<DefaultedSettings>().SetAsync(new DefaultedSettings { Retries = 5 });
+
+        Assert.Empty(observer.Writes);
+        Assert.True(await store.CountAsync(nameof(DefaultedSettings)) > 0);
+    }
+
+    /// <summary>
+    /// <c>[SettingDefault]</c> is applied when a group is read, not by <c>new T()</c>. Saving a
+    /// fresh instance therefore stores the initialiser's value, and that is a change a reader
+    /// sees — reported as one.
+    /// </summary>
+    [Fact]
+    public async Task Change_FirstWrite_OfAFreshInstance_ReportsTheAttributeDefaultItOverwrites()
+    {
+        var (mgr, _, observer) = Build();
+
+        await mgr.For<DefaultedSettings>().SetAsync(new DefaultedSettings());
+
+        var change = Assert.Single(Assert.Single(observer.Writes).Changes);
+        Assert.Equal(new SettingChange(nameof(DefaultedSettings.Retries), "5", "0", IsRedacted: false), change);
+    }
+
+    [Fact]
+    public async Task Change_SecondWrite_ReportsTheFirstWritesValue()
+    {
+        var (mgr, _, observer) = Build();
+
+        await mgr.For<DefaultedSettings>().SetAsync(new DefaultedSettings { RetentionDays = 45 });
+        observer.Writes.Clear();
+        await mgr.For<DefaultedSettings>().SetAsync(new DefaultedSettings { RetentionDays = 60 });
+
+        Assert.Equal("45", Single(observer, nameof(DefaultedSettings.RetentionDays)).OldValue);
+    }
+
+    /// <summary>The single-property write builds its notification on the same rule.</summary>
+    [Fact]
+    public async Task Change_SinglePropertyWrite_WithNoStoredRow_ReportsTheDefault()
+    {
+        var (mgr, _, observer) = Build();
+
+        await mgr.For<DefaultedSettings>().SetAsync(x => x.RetentionDays, 45);
+
+        Assert.Equal("30", Single(observer, nameof(DefaultedSettings.RetentionDays)).OldValue);
+    }
+
+    [Fact]
+    public async Task Change_SinglePropertyWrite_OfItsDefault_RaisesNoNotification()
+    {
+        var (mgr, _, observer) = Build();
+
+        await mgr.For<DefaultedSettings>().SetAsync(x => x.RetentionDays, 30);
+
+        Assert.Empty(observer.Writes);
+    }
+
+    /// <summary>
+    /// A secret's default is compared as plaintext, never as ciphertext, and a changed secret
+    /// stays redacted: the default is a value too.
+    /// </summary>
+    [Fact]
+    public async Task Change_FirstWrite_OfASensitiveProperty_ComparesPlaintext_AndStaysRedacted()
+    {
+        var key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var (mgr, _, observer) = Build(new AesSettingEncryptor(key));
+
+        await mgr.For<DefaultedSettings>().SetAsync(new DefaultedSettings { ApiKey = "default-key", Host = "a", Retries = 5 });
+        Assert.DoesNotContain(Assert.Single(observer.Writes).Changes, c => c.PropertyName == nameof(DefaultedSettings.ApiKey));
+
+        await mgr.For<DefaultedSettings>().ClearAsync();
+        observer.Writes.Clear();
+
+        await mgr.For<DefaultedSettings>().SetAsync(new DefaultedSettings { ApiKey = "another-key" });
+        var change = Single(observer, nameof(DefaultedSettings.ApiKey));
+        Assert.True(change.IsRedacted);
+        Assert.Null(change.OldValue);
+        Assert.Null(change.NewValue);
+    }
+
+    /// <summary>A clear still reports what the deleted rows held, defaults or not.</summary>
+    [Fact]
+    public async Task Clear_AfterAFirstSaveOfDefaults_ListsTheDeletedRows()
+    {
+        var (mgr, _, observer) = Build();
+
+        await mgr.For<DefaultedSettings>().SetAsync(new DefaultedSettings { Retries = 5 });
+        await mgr.For<DefaultedSettings>().ClearAsync();
+
+        var write = Assert.Single(observer.Writes);
+        Assert.Equal(SettingWriteKind.Cleared, write.Kind);
+        Assert.Contains(write.Changes, c => c.PropertyName == nameof(DefaultedSettings.RetentionDays) && c.OldValue == "30");
     }
 
     /// <summary>
@@ -435,6 +575,15 @@ public class SettingWriteObserverTests
         public string? Host { get; set; }
         public int Port { get; set; }
         [Sensitive] public string? Secret { get; set; }
+    }
+
+    [SettingGroup("defaulted")]
+    public class DefaultedSettings
+    {
+        public int RetentionDays { get; set; } = 30;
+        [SettingDefault(5)] public int Retries { get; set; }
+        public string? Host { get; set; }
+        [Sensitive] public string ApiKey { get; set; } = "default-key";
     }
 
     private sealed class RecordingObserver : ISettingWriteObserver

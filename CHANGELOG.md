@@ -5,6 +5,23 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+Serving a second copy of the library over HTTP: an application that registers the library twice —
+once in its own container, once in a second container bound to another database — can now declare
+which groups each copy has and map each over its own container, under its own prefix. Everything
+below is additive except one change to what write notifications report on a first save.
+
+### Added
+- `SettingBuilder.AddGroup<T>(route, configure)` and `AddGroup(Type, route, configure)`: declare the groups a container serves. Once a container declares any, `MapSettingsEndpoints` maps exactly those and no longer scans the loaded assemblies, so a declared class needs no `[SettingGroup]`; a container that declares none maps every attributed class, as before. The route defaults to the attribute's. Each registers a `SettingGroupRegistration`. `Build()` refuses a group with no route, two groups on one route or with one name, a type declared twice and a class without a public parameterless constructor. See [Defining settings](docs/defining-settings.md#declaring-the-groups-a-container-serves).
+- `SettingGroupOptions.Policy` and `.WritePolicy`: optional authorization policies for a declared group — every route, or the `POST` alone. A policy adds to a `[Authorize]` on the class, never replaces it.
+- `MapSettingsEndpoints(Action<SettingEndpointOptions>)`, returning the `RouteGroupBuilder` every endpoint is mapped in. `SettingEndpointOptions` has `Prefix` (default `api/settings`), `RequireIfMatch`, `IncludeDiscovery`, and `Container` / `RequestServices` to serve a second container's groups from that container's services. `Container` without `RequestServices` throws at map time. Under a non-default prefix, endpoint names are scoped by it (`ApiAdminSettingsGet{Class}`) so two mappings cannot collide. See [REST API endpoints](docs/rest-api.md#options).
+- `UseFluentValidation(assembly, validates)` and `AddFluentValidationSettings(assembly, validates)`: register only the validators whose validated type the filter accepts, with their `ISettingValidator` bridges. For an assembly that also holds validators a second container cannot resolve.
+- [Limitations](docs/limitations.md), a page gathering what the library does not do. [Caching](docs/caching.md#two-copies-of-the-library-sharing-one-cache) now documents both parameters of `SynchronizeThroughDistributedCache`, and that two copies sharing one cache need different key prefixes.
+
+### Changed
+- **A property's first save reports its default as `OldValue`, as BREAKING in prerelease for observers and participants.** A property with no stored row used to be reported as changing from `null`, although every reader saw its default until then — so an audit trail showed `RetentionDays: (none) → 30` for a value that was already 30. Its `OldValue` is now that default (the initialiser, or `[SettingDefault]`), in stored form. A first-save property whose value equals its default is still written but no longer reported, and a first save of nothing but defaults raises no notification. `[Sensitive]` properties stay redacted. Clears are unchanged. An observer that took `OldValue == null` to mean "first save" cannot any more; check `ExistsAsync()` before writing instead.
+- The group list's `requiresAuthorization` is now true for a group protected by any of the three layers: `[Authorize]`, a declared `Policy` or `WritePolicy`, or a policy on the endpoints' route group — the one `MapSettingsEndpoints(o => …)` returns **or any group it is mapped inside**. This reaches existing callers too: an application that calls `MapSettingsEndpoints()` inside a group requiring authorization now sees `true` for every group, where it saw `true` only for classes with `[Authorize]`. The routes and who may reach them are unchanged; the flag now says what was already so.
+- The handlers behind the generated endpoints resolve `ISettingManager` and the other services from the request's services through `RequestServices` instead of binding them as parameters. Routes, bodies, status codes and the OpenAPI output are unchanged.
+
 ### Security
 - **Aspire moved from 13.6.4 to 13.6.5**, for
   [GHSA-f7vh-h5g3-7jrh](https://github.com/advisories/GHSA-f7vh-h5g3-7jrh) (CVE-2026-120006), an

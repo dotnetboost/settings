@@ -3,7 +3,7 @@
 New here? Start with the [5-minute quick start](../README.md#get-started-in-5-minutes).
 
 **Setting up**
-- [Defining settings](defining-settings.md): `[SettingGroup]`, group names, default values
+- [Defining settings](defining-settings.md): `[SettingGroup]`, group names, default values, declaring the groups a container serves
 - [Storage providers](storage-providers.md): EF Core, Dapper, MongoDB
 - [Reading and writing settings](reading-and-writing.md): the accessor API, concurrent writes
 
@@ -23,3 +23,4 @@ New here? Start with the [5-minute quick start](../README.md#get-started-in-5-mi
 **Reference**
 - [Configuration reference](configuration-reference.md): every `AddSettings()` builder method
 - [Architecture](architecture.md): how the pieces fit, repo layout, running the tests
+- [Limitations](limitations.md): what the library does not do, or does with a catch
