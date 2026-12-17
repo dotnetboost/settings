@@ -5,10 +5,17 @@ This project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Serving a second copy of the library over HTTP: an application that registers the library twice —
-once in its own container, once in a second container bound to another database — can now declare
-which groups each copy has and map each over its own container, under its own prefix. Everything
-below is additive except one change to what write notifications report on a first save.
+## [1.0.0-preview.4] — 2026-12-17
+
+The fourth prerelease. It serves a second copy of the library over HTTP: an application that
+registers the library twice — once in its own container, once in a second container bound to
+another database — can now declare which groups each copy has and map each over its own container,
+under its own prefix.
+
+**One breaking change from `1.0.0-preview.3`**, for write observers and participants: a property's
+first save now reports its default as `OldValue`, and a first save of nothing but defaults raises no
+notification. The entry below carries the step to take. Every call that compiled against
+preview.3 still compiles. Still not frozen: pin an exact version rather than a floating range.
 
 ### Added
 - `SettingBuilder.AddGroup<T>(route, configure)` and `AddGroup(Type, route, configure)`: declare the groups a container serves. Once a container declares any, `MapSettingsEndpoints` maps exactly those and no longer scans the loaded assemblies, so a declared class needs no `[SettingGroup]`; a container that declares none maps every attributed class, as before. The route defaults to the attribute's. Each registers a `SettingGroupRegistration`. `Build()` refuses a group with no route, two groups on one route or with one name, a type declared twice and a class without a public parameterless constructor. See [Defining settings](docs/defining-settings.md#declaring-the-groups-a-container-serves).
@@ -22,11 +29,14 @@ below is additive except one change to what write notifications report on a firs
 - The group list's `requiresAuthorization` is now true for a group protected by any of the three layers: `[Authorize]`, a declared `Policy` or `WritePolicy`, or a policy on the endpoints' route group — the one `MapSettingsEndpoints(o => …)` returns **or any group it is mapped inside**. This reaches existing callers too: an application that calls `MapSettingsEndpoints()` inside a group requiring authorization now sees `true` for every group, where it saw `true` only for classes with `[Authorize]`. The routes and who may reach them are unchanged; the flag now says what was already so.
 - The handlers behind the generated endpoints resolve `ISettingManager` and the other services from the request's services through `RequestServices` instead of binding them as parameters. Routes, bodies, status codes and the OpenAPI output are unchanged.
 
+### Fixed
+- **`Microsoft.SourceLink.GitHub` is no longer a dependency of the packages.** It was referenced without `PrivateAssets="All"`, so every package from `1.0.0-preview.1` to `preview.3` listed it, and its targets ran in consuming applications' builds with the warning *Source control information is not available - the generated source link is empty*. Source Link still embeds source-control metadata into the PDBs.
+
 ### Security
 - **Aspire moved from 13.6.4 to 13.6.5**, for
   [GHSA-f7vh-h5g3-7jrh](https://github.com/advisories/GHSA-f7vh-h5g3-7jrh) (CVE-2026-120006), an
   elevation-of-privilege vulnerability in `Aspire.Hosting` and `Aspire.Hosting.AppHost` below
-  13.6.5. Only the local AppHost and the sample app uses Aspire; no shipped package depends on it, so nothing
+  13.6.5. Only the local AppHost and the sample app use Aspire; no shipped package depends on it, so nothing
   that consumes the library is affected. NuGet's audit fails the restore on 13.6.4, which is what
   this unblocks.
 - Aspire 13.6.5 needs `Microsoft.Extensions.*` 10.0.14, so the tests, the sample and the AppHost now take it. The shipped
